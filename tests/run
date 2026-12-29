@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# Runs the switcher in real zellij sessions, in tmux. Every group of tests has its own
+# home folder and zellij server, so your sessions are left alone.
+#
+# Usage: tests/run [group...]    Set KEEP=1 to keep the last screen of failed tests
+# shellcheck disable=SC2329 # the tests are called by name
+set -euo pipefail
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+groups=(switch create projects remove odd small)
+
+if (($# != 1)); then
+  if (($# > 1)); then groups=("$@"); fi
+  out=$(mktemp -d)
+  for group in "${groups[@]}"; do "$0" "$group" >"$out/$group" 2>&1 && touch "$out/$group.ok" & done
+  wait
+  status=0
+  for group in "${groups[@]}"; do
+    echo "$group"
+    sed 's/^/  /' "$out/$group"
+    if [[ ! -f $out/$group.ok ]]; then
+      status=1
+      if ! grep -q "^FAIL" "$out/$group"; then echo "  FAIL  stopped before the end"; fi
+    fi
+  done
+  rm -rf "$out"
+  exit $status
+fi
+
+#
+# Setup
+#
+
+# Short, as the path of a socket is limited to about 100 characters
+home=$(mktemp -d /tmp/zqs.XXXXXX)
+while IFS= read -r name; do unset "$name"; done < <(compgen -e | grep -E '^(ZELLIJ|FZF|XDG|TMUX|GIT)' || true)
+export HOME=$home ZELLIJ_SOCKET_DIR=$home/s XDG_RUNTIME_DIR=$home/run XDG_STATE_HOME=$home/state _ZO_DATA_DIR=$home/zoxide
+export PATH=$root:$PATH SHELL=$BASH TERM=xterm-256color LC_ALL=C.UTF-8
+mkdir -p "$home"/{s,run,zoxide} "$home/.config/zellij/layouts" "$home"/code/{website,recipes,shop/docs,api/docs}
+printf 'PS1="$ "\n' >"$home/.bashrc"
+cat >"$home/.config/zellij/config.kdl" <<KDL
+show_startup_tips false
+show_release_notes false
+default_shell "$BASH"
+keybinds {
+  shared {
+    bind "Alt s" { Run "zellij-quickswitch" "next" "--layout" "two-tabs" { background true; }; }
+    bind "Alt a" { Run "zellij-quickswitch" "previous" "--layout" "two-tabs" { background true; }; }
+  }
+}
+KDL
+cat >"$home/.config/zellij/layouts/two-tabs.kdl" <<'KDL'
+layout {
+  default_tab_template {
+    children
+    pane size=1 borderless=true { plugin location="compact-bar"; }
+  }
+  tab
+  tab
+}
+KDL
+cat >"$home/.config/zellij/layouts/default.kdl" <<'KDL'
+layout {
+  default_tab_template {
+    children
+    pane size=1 borderless=true { plugin location="compact-bar"; }
+  }
+}
+KDL
+# Marks the welcome window as seen
+mkdir -p "$home/.local/share/zellij"
+echo '{"flags": ["DesktopAppIntroduced", "WizardDismissed", "SetupApproved"]}' >"$home/.local/share/zellij/desktop_integration.json"
+git config --global init.defaultBranch main
+for folder in code/{website,recipes,shop/docs,api/docs}; do
+  git -C "$home/$folder" init -q
+  zoxide add "$home/$folder"
+done
+
+terminal() { tmux -L "zqs-${home##*.}" -f /dev/null "$@"; }
+cleanup() {
+  local _
+  terminal kill-server 2>/dev/null || true
+  zellij kill-all-sessions --yes >/dev/null 2>&1 || true
+  # Zellij may still be writing to it
+  for _ in {1..10}; do
+    if rm -rf "$home" 2>/dev/null; then break; fi
+    sleep 0.2
+  done
+}
+trap cleanup EXIT
+
+new() { (cd "$2" && zellij attach --create-background "$1" >/dev/null); }
+new alpha "$home"
+new beta "$home/code/website"
+new "gamma ray" "$home/code/recipes"
+terminal new-session -d -x 160 -y 50 "zellij attach alpha"
+
+failed=0
+screen() { terminal capture-pane -p; }
+press() {
+  local key
+  for key in "$@"; do
+    terminal send-keys "$key"
+    sleep 0.15
+  done
+}
+write() { terminal send-keys -l "$1" && sleep 0.4; }
+until_true() {
+  local _
+  for _ in {1..50}; do
+    if "$@"; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+shows() { screen | grep -qF -- "$1"; }
+hides() { ! shows "$1"; }
+# The bar shows the name of the session and the input mode
+session_is() { hides "Esc close" && shows "($1)"; }
+state_of() {
+  zellij list-sessions --no-formatting | while IFS= read -r line; do
+    if [[ ${line%% \[Created *} == "$1" ]]; then
+      if [[ $line == *EXITED* ]]; then echo exited; else echo running; fi
+    fi
+  done
+}
+state_is() { [[ $(state_of "$1") == "$2" ]]; }
+tabs() { zellij --session "$1" action list-tabs --json </dev/null | jq length; }
+folder() {
+  zellij --session "$1" action list-panes --json </dev/null | jq -r 'map(select(.is_plugin | not))[0].pane_cwd'
+}
+check() {
+  local text=$1
+  shift
+  if until_true "$@"; then
+    echo "ok    $text"
+  else
+    echo "FAIL  $text"
+    failed=1
+    if [[ -n ${KEEP:-} ]]; then screen; fi
+  fi
+}
+panes_are() {
+  [[ $(zellij --session "$1" action list-panes --json </dev/null | jq 'map(select(.is_plugin | not)) | length') == "$2" ]]
+}
+tabs_are() { [[ $(tabs "$1") == "$2" ]]; }
+folder_is() { [[ $(folder "$1") == "$2" ]]; }
+open() {
+  press "${1:-M-s}"
+  until_true shows "Search sessions" || true
+  sleep 0.3
+}
+# A key pressed while it is still closing is lost
+close() { press Escape && until_true hides "Esc close" && sleep 0.3; }
+
+until_true shows "(alpha)" || {
+  echo "zellij did not start"
+  screen
+  exit 1
+}
+sleep 1
+
+#
+# Tests
+#
+
+test_switch() {
+  open
+  check "marks the current session" shows "alpha (here)"
+  write gamma
+  press Enter
+  check "switches to the typed session" session_is "gamma ray"
+  check "which is not locked" shows NORMAL
+  open && press Enter
+  check "Enter goes back to the previous session" session_is alpha
+  check "which is not locked anymore" shows NORMAL
+  open && write beta && press Enter && until_true session_is beta
+  open && press M-s Enter
+  check "the keybind moves the selection when open" session_is "gamma ray"
+  open M-a && press Enter
+  check "previous starts at the end of the running sessions" session_is alpha
+  open && write nothing && press Enter
+  check "Enter without a match keeps it open" shows "nothing"
+  close
+  check "Esc closes it" hides "Esc close"
+  check "and leaves locked mode" shows NORMAL
+  check "leaves no pane behind" panes_are alpha 1
+  sed -i.bak 's/"two-tabs" {/"two-tabs" "--mode" "locked" {/' "$home/.config/zellij/config.kdl"
+  sleep 2
+  open && close
+  check "or stays in it with --mode locked" shows LOCKED
+}
+
+test_create() {
+  open && write bet
+  check "shows the first layout for a new name" shows "[two-tabs]"
+  press M-Enter
+  check "Alt Enter creates exactly that name" session_is bet
+  check "with the layout" tabs_are bet 2
+  check "in the folder of the pane" folder_is bet "$home"
+  open && write beta && press Enter && until_true session_is beta
+  open && write "one more" && press C-o
+  check "Ctrl O goes to the next layout" shows "[default]"
+  press M-Enter
+  check "accepts a space" session_is "one more"
+  check "uses the chosen layout" tabs_are "one more" 1
+  check "in the folder of that pane" folder_is "one more" "$home/code/website"
+  open && write beta
+  check "hides the layout for an existing name" hides "[two-tabs]"
+  press M-Enter
+  check "Alt Enter switches to an existing name" session_is beta
+  open && write a/b && press M-Enter
+  check "refuses a slash" shows "A name cannot contain /"
+}
+
+test_projects() {
+  open && press C-p
+  check "Ctrl P shows the projects" shows "Search projects"
+  check "names the same folders after their parents" shows "api-docs"
+  check "for all of them" shows "shop-docs"
+  write shop && press Enter
+  check "opens a project" session_is shop-docs
+  check "in its folder" folder_is shop-docs "$home/code/shop/docs"
+  open && press C-p && until_true shows "Search projects" && write shop
+  check "marks the current project" shows "shop-docs (here)"
+  check "hides the layout if it has a session" hides "[two-tabs]"
+  press C-p
+  check "Ctrl P goes back to the sessions" shows "Search sessions"
+}
+
+test_remove() {
+  open && write beta && press C-x
+  check "Ctrl X asks first" shows "Kill beta? Press Ctrl+X again"
+  press Escape
+  check "Esc cancels" shows "Search sessions"
+  check "without killing" state_is beta running
+  press C-x C-x
+  check "Ctrl X twice kills" state_is beta exited
+  sleep 0.5
+  check "shows how to resurrect it" shows "Press [Enter] to resurrect"
+  press Enter
+  check "Enter resurrects it" session_is beta
+  check "it runs again" state_is beta running
+  open && write beta && press C-x C-x
+  check "refuses to kill the current session" shows "This is the current session"
+  check "which keeps running" state_is beta running
+  close
+  open && write gamma && press C-x C-x && until_true state_is "gamma ray" exited && sleep 0.5
+  press C-x
+  check "asks before deleting" shows "Delete gamma ray? Press Ctrl+X again"
+  press C-x
+  check "deletes an exited session" state_is "gamma ray" ""
+}
+
+test_odd() {
+  new gam "$home"
+  new "gamma two" "$home"
+  new "odd (current)" "$home"
+  new "x \$(id) 'q\" *" "$home"
+  open && press Tab Tab && write gam
+  press Enter
+  check "typing selects the best match" session_is gam
+  open
+  check "a name can look like a marker of zellij" shows "odd (current)"
+  check "the current session is still known" shows "gam (here)"
+  write "id" && press Enter
+  check "special characters are kept" session_is "x \$(id) 'q\" *"
+  open && write two && press C-x && write " " && press C-x
+  check "typing cancels killing" shows "Kill gamma two? Press Ctrl+X again"
+  check "so it is still running" state_is "gamma two" running
+  press Escape
+  close
+  mkdir -p "$home/code/-n" && zoxide add "$home/code/-n"
+  open && press C-p
+  check "a project can have the name of an option" shows "code/-n"
+  check "without breaking the others" shows "code/website"
+  close
+  printf '\t/tmp\n\nbeta\n' >>"$XDG_STATE_HOME/zellij-quickswitch/history"
+  open
+  check "opens with a broken history" shows "Esc close"
+  close
+}
+
+test_small() {
+  terminal resize-window -x 80 -y 9
+  sleep 0.5
+  press M-s
+  sleep 3
+  check "is not left locked without room for it" shows NORMAL
+  terminal resize-window -x 160 -y 50
+  sleep 0.5
+  open
+  check "opens when there is room again" shows "Esc close"
+  close
+  printf '#!/bin/sh\necho "unknown option" >&2\nexit 2\n' >"$home/fzf"
+  chmod +x "$home/fzf"
+  # The server has the PATH that it was started with
+  terminal kill-server
+  zellij kill-all-sessions --yes >/dev/null 2>&1
+  export PATH=$home:$PATH
+  new last "$home"
+  terminal new-session -d -x 160 -y 50 "zellij attach last"
+  until_true shows "(last)" && sleep 1
+  press M-s
+  sleep 1.5
+  check "shows the errors of fzf" shows "unknown option"
+  press x
+  check "closes with any key" hides "unknown option"
+  check "and unlocks" shows NORMAL
+}
+
+"test_$1"
+exit $failed

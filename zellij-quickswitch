@@ -1,0 +1,673 @@
+#!/usr/bin/env bash
+# Switch between zellij sessions like Alt Tab, with as few keypresses as possible
+#
+# The keybinds run "next" and "previous". The commands that start with an underscore
+# are used by the switcher itself and by fzf.
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: zellij-quickswitch next|previous [options]
+
+Opens the switcher inside of a zellij session, with the session used before the
+current one selected. Moves the selection when the switcher is open already.
+
+Options:
+  --layout <name>  The layout for new sessions that is offered first (default: default)
+  --mode <mode>    The input mode to return to when it closes (default: normal)
+  -h, --help       Print this help
+USAGE
+}
+
+# Name and folder of each session, the last used one first
+state=${XDG_STATE_HOME:-$HOME/.local/state}/zellij-quickswitch
+history=$state/history
+# Process and pane of the open switcher
+open=$state/open-${ZELLIJ_SESSION_NAME:-}
+max_exited=5
+default_layout=default
+mode=normal
+
+#
+# Sessions
+#
+
+# Runs an action in another session, without waiting long for one that is stuck. Not
+# every system has timeout
+zj() {
+  local limit=()
+  if type timeout &>/dev/null; then limit=(timeout 2); fi
+  "${limit[@]}" zellij --session "$1" action "${@:2}" </dev/null 2>/dev/null
+}
+
+# Id, folder and title of the focused pane of each tab. A session has no active tab
+# while no terminal is attached to it, so nothing can be asked without a pane id
+panes() {
+  zj "$1" list-panes --json | jq -r '
+    map(select(.is_focused and (.is_plugin or .is_floating | not)))
+    | unique_by(.tab_position)[] | [.id, .pane_cwd // "", .title] | join("\t")
+  '
+}
+
+has() {
+  local name wanted=$1
+  shift
+  for name in "$@"; do
+    if [[ $name == "$wanted" ]]; then return 0; fi
+  done
+  return 1
+}
+
+# Sets current, running and exited, the last used one first, and folders
+load_sessions() {
+  local line name folder known=() found_running=() found_exited=()
+  declare -gA folders=()
+  current=$ZELLIJ_SESSION_NAME
+  while IFS= read -r line; do
+    # The name can contain anything, even these markers
+    name=${line% \[Created *}
+    line=${line##* \[Created }
+    if [[ $line == *"(EXITED"* ]]; then
+      found_exited+=("$name")
+    elif [[ $line == *"(current)"* ]]; then
+      current=$name
+    else
+      found_running+=("$name")
+    fi
+  done < <(zellij list-sessions --no-formatting)
+
+  if [[ -f $history ]]; then
+    while IFS= read -r line; do
+      name=${line%%$'\t'*}
+      if [[ -z $name ]]; then continue; fi
+      known+=("$name")
+      if [[ $line == *$'\t'* ]]; then folders[$name]=${line#*$'\t'}; fi
+    done <"$history"
+  fi
+
+  running=("$current") exited=()
+  for name in "${known[@]}" "${found_running[@]}" "${found_exited[@]}"; do
+    if has "$name" "${running[@]}" "${exited[@]}"; then continue; fi
+    if has "$name" "${found_running[@]}"; then
+      running+=("$name")
+    elif has "$name" "${found_exited[@]}"; then
+      exited+=("$name")
+    fi
+  done
+}
+
+# Exited sessions cannot be asked for their folder, so remember it while they run
+load_folders() {
+  local name folder
+  while IFS=$'\t' read -r name folder; do
+    if [[ -n $folder ]]; then folders[$name]=$folder; fi
+  done < <(
+    for name in "${running[@]}"; do
+      panes "$name" | {
+        IFS= read -r line || true
+        line=${line#*$'\t'}
+        printf '%s\t%s\n' "$name" "${line%%$'\t'*}"
+      } &
+    done
+    wait
+  )
+}
+
+save_history() {
+  local name
+  for name in "${running[@]}" "${exited[@]}"; do
+    printf '%s\t%s\n' "$name" "${folders[$name]:-}"
+  done >"$history.$$"
+  mv "$history.$$" "$history"
+}
+
+branch_of() {
+  if [[ ! -d $1 ]]; then return; fi
+  git -C "$1" symbolic-ref --quiet --short HEAD 2>/dev/null ||
+    git -C "$1" rev-parse --short HEAD 2>/dev/null || true
+}
+
+#
+# Rows: the name and folder, hidden, then what is shown
+#
+
+# Functions that return a text put it in REPLY. A command substitution would start a
+# process each time, which adds up with hundreds of rows, or on every typed key
+
+# A color of the theme in FZF_DEFAULT_OPTS, or one of the terminal's 16 colors
+theme() {
+  REPLY=$2
+  if [[ ${FZF_DEFAULT_OPTS:-} =~ [=,]$1:(#[0-9a-fA-F]{6}) ]]; then REPLY=${BASH_REMATCH[1]}; fi
+}
+
+escape_code() {
+  if [[ $1 == \#* ]]; then
+    printf -v REPLY '\e[38;2;%d;%d;%dm' "0x${1:1:2}" "0x${1:3:2}" "0x${1:5:2}"
+  else
+    REPLY=$'\e'"[3$1m"
+  fi
+}
+
+theme prompt 6
+sessions_color=$REPLY
+theme header 3
+projects_color=$REPLY
+running_dot=$'\e[32m●\e[m'
+exited_dot=$'\e[2m○\e[m'
+
+# Pads a text to a width, or cuts off its end, or its start with "left"
+fit() {
+  local text=$1 width=$2
+  if ((${#text} > width)); then
+    if [[ ${3:-} == left ]]; then text=…${text:1-width}; else text=${text:0:width-1}…; fi
+  fi
+  printf -v REPLY '%s%*s' "$text" $((width - ${#text})) ""
+}
+
+# ~/Projects/website
+short_home() {
+  if [[ $1 == "$HOME" || $1 == "$HOME"/* ]]; then REPLY="~${1#"$HOME"}"; else REPLY=$1; fi
+}
+
+# ~/P/website
+short_path() {
+  local path short="" part parts
+  short_home "$1"
+  path=$REPLY
+  if [[ $path == */* ]]; then
+    IFS=/ read -ra parts <<<"${path%/*}/"
+    for part in "${parts[@]}"; do
+      if [[ $part == .* ]]; then short+=${part:0:2}/; else short+=${part:0:1}/; fi
+    done
+  fi
+  REPLY=$short${path##*/}
+}
+
+here="(here)"
+
+name_width() {
+  local name length width=12
+  for name in "$@"; do
+    length=${#name}
+    if [[ $name == "$current" ]]; then length=$((length + ${#here})); fi
+    if ((length > width)); then width=$length; fi
+  done
+  REPLY=$((width > 28 ? 28 : width))
+}
+
+# The name in a color, padded to a width. The marker of the current session is in
+# the next field, as it is not part of the name when searching
+name_fields() {
+  local name=$1 width=$2 color=$3 mark=""
+  if [[ $name == "$current" ]]; then mark=$here width=$((width - ${#here})); fi
+  if ((${#name} > width)); then name=${name:0:width-1}…; fi
+  printf -v REPLY '%s%s\e[m\t\e[2m%s\e[m%*s' "$color" "$name" "$mark" $((width - ${#name})) ""
+}
+
+# The last $2 parts of a path, as a session name
+project_name() {
+  local name=${1##*/} path=${1%/*} i
+  for ((i = 1; i < $2; i++)); do
+    if [[ -z $path ]]; then break; fi
+    name=${path##*/}-$name path=${path%/*}
+  done
+  REPLY=${name:-root}
+}
+
+session_rows() {
+  local name width folder branch dot color dim running_color main_color shown fields
+  shown=("${running[@]}" "${exited[@]:0:max_exited}")
+  name_width "${shown[@]}"
+  width=$REPLY
+  escape_code "$sessions_color"
+  running_color=$REPLY
+  escape_code "$projects_color"
+  main_color=$REPLY
+  fit Name "$width"
+  printf '\t\t\t  %s\t  %-24s  %s\n' "$REPLY" Folder Branch
+  for name in "${shown[@]}"; do
+    folder=${folders[$name]:-}
+    branch=$(branch_of "$folder")
+    if has "$name" "${running[@]}"; then
+      dot=$running_dot color=$running_color dim=""
+      if [[ $branch == main || $branch == master ]]; then branch=$main_color$branch; fi
+    else
+      dot=$exited_dot color=$'\e[2m' dim=$'\e[2m'
+    fi
+    name_fields "$name" "$width" "$color"
+    fields=$REPLY
+    short_path "$folder"
+    fit "${REPLY:-–}" 24 left
+    printf '%s\t%s\t%s \t%s  %s%s  %s\e[m\n' "$name" "$folder" "$dot" \
+      "$fields" "$dim" "$REPLY" "${branch:-–}"
+  done
+}
+
+project_rows() {
+  local paths names=() width dot color i parts name fields
+  local -A count
+  mapfile -t paths < <(zoxide query --list 2>/dev/null || true)
+  for i in "${!paths[@]}"; do
+    project_name "${paths[i]}" 1
+    names[i]=$REPLY
+  done
+  # Folders with the same name get their parent folder in front
+  for parts in 2 3 4; do
+    count=()
+    for name in "${names[@]}"; do count[$name]=$((${count[$name]:-0} + 1)); done
+    if ((${#count[@]} == ${#names[@]})); then break; fi
+    for i in "${!paths[@]}"; do
+      if ((${count[${names[i]}]} > 1)); then
+        project_name "${paths[i]}" "$parts"
+        names[i]=$REPLY
+      fi
+    done
+  done
+
+  name_width "${names[@]}"
+  width=$REPLY
+  escape_code "$projects_color"
+  color=$REPLY
+  fit Name "$width"
+  printf '\t\t\t  %s\t  %s\n' "$REPLY" Folder
+  for i in "${!paths[@]}"; do
+    dot=" "
+    if has "${names[i]}" "${running[@]}"; then dot=$running_dot; fi
+    if has "${names[i]}" "${exited[@]}"; then dot=$exited_dot; fi
+    name_fields "${names[i]}" "$width" "$color"
+    fields=$REPLY
+    short_home "${paths[i]}"
+    fit "$REPLY" 45 left
+    printf '%s\t%s\t%s \t%s  %s\n' "${names[i]}" "${paths[i]}" "$dot" "$fields" "$REPLY"
+  done
+}
+
+#
+# Commands run by fzf. They share $dir, with the names of all sessions and the
+# chosen layout, and know the open $view and the $default_layout
+#
+
+# The name of the session (or the project) and its folder
+preview() {
+  local tabs tab height lines line end start branch
+  if [[ $view == projects ]]; then
+    branch=$(branch_of "$2")
+    if [[ -n $branch ]]; then printf '\e[2mBranch\e[m %s\n\n' "$branch"; fi
+    # GNU, then BSD
+    ls --color=always --group-directories-first -p "$2" 2>/dev/null || ls -p "$2"
+    return
+  fi
+  if listed "$1" "$dir/exited"; then
+    printf 'Press [\e[1;32mEnter\e[m] to resurrect session\n'
+    return
+  fi
+
+  # The title and the last lines of each tab
+  shopt -s extglob
+  mapfile -t tabs < <(panes "$1")
+  if ((${#tabs[@]} == 0)); then return; fi
+  height=$((FZF_PREVIEW_LINES / ${#tabs[@]} - 2))
+  if ((height < 3)); then height=3; fi
+  for tab in "${tabs[@]}"; do
+    printf '\e[1m%s\e[m\n' "${tab##*$'\t'}"
+    mapfile -t lines < <(zj "$1" dump-screen --ansi --pane-id "${tab%%$'\t'*}")
+    end=${#lines[@]}
+    # Skip the empty rows below the output
+    while ((end > 0)); do
+      line=${lines[end - 1]//$'\e['*([0-9;:])m/}
+      if [[ $line =~ [^[:space:]] ]]; then break; fi
+      end=$((end - 1))
+    done
+    start=$((end > height ? end - height : 0))
+    printf '%s\e[m\n' "${lines[@]:start:end-start}" ""
+  done
+}
+
+# Whether one of the files has exactly this line
+listed() {
+  local wanted=$1 file line
+  shift
+  for file in "$@"; do
+    while IFS= read -r line; do
+      if [[ $line == "$wanted" ]]; then return 0; fi
+    done <"$file"
+  done
+  return 1
+}
+
+# Whether the typed name, or the selected project, would be a new session
+is_new() {
+  local name=${FZF_QUERY:-}
+  if [[ $view == projects ]]; then
+    name=$1
+    if ((FZF_MATCH_COUNT == 0)); then return 1; fi
+  fi
+  [[ -n $name ]] && ! listed "$name" "$dir/running" "$dir/exited"
+}
+
+next_layout() {
+  local layouts=("$default_layout") current_layout file name i
+  if ! is_new "$1"; then return; fi
+  if [[ $default_layout != default ]]; then layouts+=(default); fi
+  for file in "${ZELLIJ_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/zellij}"/layouts/*.kdl; do
+    name=${file##*/}
+    name=${name%.kdl}
+    if [[ -f $file && $name != *.swap ]] && ! has "$name" "${layouts[@]}"; then layouts+=("$name"); fi
+  done
+  read -r current_layout <"$dir/layout"
+  for i in "${!layouts[@]}"; do
+    if [[ ${layouts[i]} == "$current_layout" ]]; then break; fi
+  done
+  echo "${layouts[(i + 1) % ${#layouts[@]}]}" >"$dir/layout"
+  show_layout "$1"
+}
+
+# fzf only runs the command again when it changes
+show_layout() {
+  local layout
+  read -r layout <"$dir/layout"
+  printf 'change-info-command:%q _info %q %q' "$0" "$1" "$layout"
+}
+
+search_label=" Search sessions "
+
+# Kills a running session, deletes an exited one. The first press only asks
+remove() {
+  local action=Kill _
+  if listed "$1" "$dir/exited"; then action=Delete; fi
+  if [[ $1 == "$current" ]]; then
+    printf 'change-input-label:\e[33m This is the current session '
+  elif [[ $FZF_INPUT_LABEL != *"$action $1? "* ]]; then
+    printf 'change-input-label:\e[1;31m %s %s? Press Ctrl+X again ' "$action" "$1"
+  else
+    if [[ $action == Delete ]]; then
+      zellij delete-session "$1" >/dev/null 2>&1 || true
+    elif zj "$1" save-session >/dev/null; then
+      # Without a save, a new session would be gone instead of exited
+      zellij kill-session "$1" >/dev/null 2>&1 || true
+      for _ in {1..20}; do
+        load_sessions
+        if has "$1" "${exited[@]}"; then break; fi
+        sleep 0.05
+      done
+    fi
+    printf 'change-input-label(%s)+reload-sync:%q _rows' "$search_label" "$0"
+  fi
+}
+
+#
+# The switcher
+#
+
+write_names() {
+  printf '%s\n' "${running[@]}" >"$dir/running"
+  printf '%s\n' "${exited[@]}" >"$dir/exited"
+}
+
+# Key hints, the label of the bottom border. As wide as the pane, to hide the border
+hints() {
+  local text="" length=0 columns side
+  while (($# > 0)); do
+    text+=$'\e[0m'"$1 "$'\e[2m'"$2   "
+    length=$((length + ${#1} + ${#2} + 4))
+    shift 2
+  done
+  read -r _ columns < <(stty size </dev/tty)
+  side=$(((columns - length) / 2))
+  if ((side < 0)); then side=0; fi
+  printf -v REPLY '%*s%s%*s' "$side" "" "$text" $((columns > length + side ? columns - length - side : 0)) ""
+}
+
+pick() {
+  local rows=$1 start=$2 self accent options ghost
+  printf -v self %q "$0"
+  options=(
+    --no-height --no-tmux --no-multi --no-print-query --no-expect --margin=0 --padding=0
+    --ansi --tabstop=1 --delimiter='\t' --with-nth=3.. --nth=2 --accept-nth='{1}	{2}'
+    # While typing, the shorter name wins, then the last used one
+    --tiebreak="chunk,index" --sync --cycle --with-shell="$BASH -c"
+
+    --layout=reverse-list --highlight-line --prompt=' ' --pointer='▌' --gutter=' '
+    --header-lines=1 --header-lines-border=inline --border=bottom
+    --list-border=rounded --input-border=rounded
+    --info=inline-right --info-command="$self _info" --no-separator
+    --color='header:-1:dim,info:-1:dim,hl:underline,hl+:underline'
+    --preview="$self _preview {1} {2}"
+    --preview-window='right,45%,border-rounded,nowrap,noinfo'
+
+    --bind="start:$start" --bind='resize:refresh-preview'
+    --bind='tab:down,btab:up,change:first'
+    # An Enter pressed before fzf is ready arrives as ctrl-j
+    --bind='enter:accept-non-empty,ctrl-j:accept-non-empty'
+    --bind='ctrl-p:become(echo view)'
+    --bind='focus:transform-preview-label:printf " %s " {1}'
+  )
+  # The boxes on the left have the color of the view
+  if [[ $view == projects ]]; then
+    ghost="Type to search"
+    if ! type zoxide &>/dev/null; then ghost="Projects need zoxide"; fi
+    accent=$projects_color
+    hints Enter open Ctrl+P sessions Ctrl+O layout Esc close
+    options+=(
+      --list-label=' Projects ' --input-label=' Search projects ' --ghost="$ghost"
+      --border-label="$REPLY"
+      --bind="focus:+transform:$self _show-layout {1}"
+      --bind="ctrl-o:transform:$self _next-layout {1}"
+    )
+  else
+    accent=$sessions_color
+    hints Enter switch Alt+Enter new Ctrl+P projects Ctrl+O layout Ctrl+X kill Esc close
+    # shellcheck disable=SC2016
+    options+=(
+      --list-label=' Sessions ' --input-label="$search_label"
+      --ghost='Type to search or to name a new session'
+      --border-label="$REPLY"
+      --bind='alt-enter:transform:if [[ $FZF_QUERY == */* ]]; then
+          printf "change-input-label:\e[33m A name cannot contain / "
+        elif [[ $FZF_QUERY == *[![:space:]]* ]]; then
+          echo "become:printf \"new\n%s\" \"\$FZF_QUERY\""
+        fi'
+      # Without {1}, as fzf would skip it when nothing matches
+      --bind="ctrl-o:transform:$self _next-layout ''"
+      --bind="ctrl-x:transform:$self _remove {1}"
+      # Moving, typing or Esc cancels
+      --bind="focus:+change-input-label($search_label)"
+      --bind="change:+change-input-label($search_label)"
+      --bind='esc:transform:if [[ $FZF_INPUT_LABEL == *"Press Ctrl+X again"* ]]; then
+          echo "change-input-label('"$search_label"')"
+        else
+          echo abort
+        fi'
+    )
+  fi
+  options+=(--color="list-border:$accent,list-label:$accent,input-border:$accent,input-label:$accent,prompt:$accent")
+  fzf "${options[@]}" <<<"$rows"
+}
+
+# The folder of the pane that the switcher was opened from
+folder_below() {
+  local folder
+  folder=$(
+    zellij action list-panes --json | jq -r --argjson id "$ZELLIJ_PANE_ID" '
+      (.[] | select(.id == $id and (.is_plugin | not)) | .tab_position) as $tab
+      | map(select(.tab_position == $tab and .is_focused and (.is_plugin or .is_floating | not)))
+      | first.pane_cwd // ""
+    '
+  ) || true
+  echo "${folder:-$PWD}"
+}
+
+# Does not return
+switch_to() {
+  local name=$1 folder=$2 layout
+  if [[ $name == "$current" ]]; then exit; fi
+  if has "$name" "${running[@]}" "${exited[@]}"; then
+    zellij action switch-session -- "$name"
+  else
+    read -r layout <"$dir/layout"
+    zellij action switch-session --layout "$layout" --cwd "$folder" -- "$name"
+  fi
+  # Each session has its own input mode, so there is nothing to return to
+  mode=""
+  exit
+}
+
+close() {
+  # First, as it would unlock a switcher that is opened after this
+  if [[ -n $mode ]]; then zellij action switch-mode "$mode" || true; fi
+  rm -rf "$open" "$dir"
+}
+
+check_commands() {
+  local command missing=()
+  for command in fzf jq; do
+    if ! type "$command" &>/dev/null; then missing+=("$command"); fi
+  done
+  if ((${#missing[@]} == 0)); then return; fi
+  echo "zellij-quickswitch needs ${missing[*]}. Press any key to close."
+  read -rsn 1
+  exit 1
+}
+
+pick_session() {
+  local start rows choice name status
+  dir=""
+  trap close EXIT
+  trap 'exit 0' TERM HUP
+  echo "$$ $ZELLIJ_PANE_ID" >"$open"
+  dir=$(mktemp -d)
+  check_commands
+  export dir view=sessions default_layout
+  echo "$default_layout" >"$dir/layout"
+
+  load_sessions
+  load_folders
+  save_history
+  write_names
+
+  while true; do
+    if [[ $view == projects ]]; then
+      rows=$(project_rows)
+      start=first
+    else
+      rows=$(session_rows)
+      # The session used before this one, or the last running one when going backwards
+      start="pos(2)"
+      if [[ $1 == previous ]]; then start="pos(${#running[@]})"; fi
+    fi
+    status=0
+    choice=$(pick "$rows" "$start") || status=$?
+    # 1 is nothing selected, 130 is Esc. Anything else printed an error
+    if ((status == 1 || status == 130)); then exit; fi
+    if ((status != 0)); then
+      echo "Press any key to close."
+      read -rsn 1
+      exit 1
+    fi
+    case $choice in
+      view)
+        if [[ $view == projects ]]; then view=sessions; else view=projects; fi
+        # Ctrl X may have changed them
+        load_sessions
+        write_names
+        ;;
+      new$'\n'*)
+        read -r name <<<"${choice#*$'\n'}"
+        switch_to "$name" "$(folder_below)"
+        ;;
+      *) switch_to "${choice%%$'\t'*}" "${choice#*$'\t'}" ;;
+    esac
+  done
+}
+
+# Opens the switcher, or moves its selection when it is open already
+open_or_move() {
+  local pid="" pane="" keys _
+  mkdir -p "$state"
+  # Creating the file fails if it exists, so that only one switcher opens
+  if ! (set -o noclobber && echo >"$open") 2>/dev/null; then
+    for _ in {1..100}; do
+      read -r pid pane 2>/dev/null <"$open" || true
+      if [[ -n $pane ]]; then break; fi
+      sleep 0.02 # still starting
+    done
+    if [[ -n $pane ]] && [[ $(ps -o args= -p "$pid" 2>/dev/null) == *" _pick "* ]]; then
+      if [[ $1 == next ]]; then keys=(9); else keys=(27 91 90); fi # Tab, Shift Tab
+      zellij action write --pane-id "$pane" "${keys[@]}"
+      # In case it was left open in another tab
+      zellij action focus-pane-id "$pane"
+      return
+    fi
+    echo >"$open"
+  fi
+  # So that its keys do not reach zellij
+  zellij action switch-mode locked &
+  zellij action new-pane --floating --close-on-exit --borderless true --name sessions \
+    --x 10% --y 25% --width 80% --height 50% \
+    -- "$0" _pick "$1" --layout "$default_layout" --mode "$mode" >/dev/null || true
+  wait
+  # It does not open if the terminal is too small, which not every version of zellij
+  # reports. It is open once it has written its pane, and closed if the file is gone
+  for _ in {1..100}; do
+    pane=""
+    read -r pid pane 2>/dev/null <"$open" || true
+    if [[ -n $pane || ! -e $open ]]; then return; fi
+    sleep 0.02
+  done
+  rm -f "$open"
+  zellij action switch-mode "$mode"
+}
+
+command=${1:-}
+if (($# > 0)); then shift; fi
+
+case $command in
+  _preview) preview "$1" "$2" ;;
+  _info)
+    if is_new "${1:-}"; then
+      read -r layout <"$dir/layout"
+      printf '\e[0;32m[%s]' "$layout"
+    fi
+    ;;
+  _next-layout) next_layout "$1" ;;
+  _show-layout) show_layout "$1" ;;
+  _remove)
+    IFS= read -r current <"$dir/running"
+    remove "$1"
+    ;;
+  _rows)
+    load_sessions
+    load_folders
+    save_history
+    write_names
+    session_rows
+    ;;
+  next | previous | _pick)
+    direction=$command
+    if [[ $command == _pick ]]; then
+      direction=$1
+      shift
+    fi
+    while (($# > 0)); do
+      case $1 in
+        --layout) default_layout=${2:?"--layout needs a name"} ;;
+        --mode) mode=${2:?"--mode needs an input mode"} ;;
+        *)
+          usage >&2
+          exit 1
+          ;;
+      esac
+      shift 2
+    done
+    if [[ -z ${ZELLIJ_SESSION_NAME:-} ]]; then
+      echo "zellij-quickswitch only works inside of a zellij session" >&2
+      exit 1
+    fi
+    if [[ $command == _pick ]]; then pick_session "$direction"; else open_or_move "$direction"; fi
+    ;;
+  -h | --help) usage ;;
+  *)
+    usage >&2
+    exit 1
+    ;;
+esac
