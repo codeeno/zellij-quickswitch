@@ -33,6 +33,7 @@ fi
 
 # Short, as the path of a socket is limited to about 100 characters
 home=$(mktemp -d /tmp/zqs.XXXXXX)
+home=$(cd "$home" && pwd -P) # /tmp is a link on macOS
 while IFS= read -r name; do unset "$name"; done < <(compgen -e | grep -E '^(ZELLIJ|FZF|XDG|TMUX|GIT)' || true)
 export HOME=$home ZELLIJ_SOCKET_DIR=$home/s XDG_RUNTIME_DIR=$home/run XDG_STATE_HOME=$home/state _ZO_DATA_DIR=$home/zoxide
 export PATH=$root:$PATH SHELL=$BASH TERM=xterm-256color LC_ALL=C.UTF-8
@@ -211,6 +212,9 @@ test_create() {
   check "Alt Enter switches to an existing name" session_is beta
   open && write a/b && press M-Enter
   check "refuses a slash" shows "A name cannot contain /"
+  close
+  open && write .hidden && press M-Enter
+  check "refuses a leading dot" shows "A name cannot start with ."
 }
 
 test_projects() {
@@ -226,6 +230,11 @@ test_projects() {
   check "hides the layout if it has a session" hides "[two-tabs]"
   press C-p
   check "Ctrl P goes back to the sessions" shows "Search sessions"
+  close
+  mkdir -p "$home/code/.hidden" && zoxide add "$home/code/.hidden"
+  open && press C-p && until_true shows "Search projects" && write hidden && press Enter
+  check "opens a hidden folder without its leading dot" session_is hidden
+  check "in its folder" folder_is hidden "$home/code/.hidden"
 }
 
 test_remove() {
@@ -265,7 +274,9 @@ test_rename() {
   check "refuses a name that exists" shows "gamma ray exists already"
   press BSpace BSpace BSpace BSpace BSpace BSpace BSpace BSpace BSpace && write a/b && press Enter
   check "refuses a slash" shows "A name cannot contain /"
-  press BSpace BSpace BSpace && write "-b c" && press Enter
+  press BSpace BSpace BSpace && write .b && press Enter
+  check "refuses a leading dot" shows "A name cannot start with ."
+  press BSpace BSpace && write "-b c" && press Enter
   check "Enter renames it" state_is "-b c" running
   check "the old name is gone" state_is beta ""
   check "and goes back to the sessions" shows "Search sessions"

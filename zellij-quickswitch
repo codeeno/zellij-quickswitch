@@ -204,13 +204,15 @@ name_fields() {
   printf -v REPLY '%s%s\e[m\t\e[2m%s\e[m%*s' "$color" "$name" "$mark" $((width - ${#name})) ""
 }
 
-# The last $2 parts of a path, as a session name
+# The last $2 parts of a path, as a session name. Without leading dots, as zellij does
+# not find sessions that start with one, so that no action works in them
 project_name() {
   local name=${1##*/} path=${1%/*} i
   for ((i = 1; i < $2; i++)); do
     if [[ -z $path ]]; then break; fi
     name=${path##*/}-$name path=${path%/*}
   done
+  name=${name#"${name%%[!.]*}"}
   REPLY=${name:-root}
 }
 
@@ -414,6 +416,8 @@ rename_check() {
     printf 'change-input-label:\e[33m Type the new name '
   elif [[ $query == */* ]]; then
     printf 'change-input-label:\e[33m A name cannot contain / '
+  elif [[ $query == .* ]]; then
+    printf 'change-input-label:\e[33m A name cannot start with . '
   elif [[ $query == "$old" ]]; then
     echo "become:echo back"
   elif listed "$query" "$dir/running" "$dir/exited"; then
@@ -508,6 +512,8 @@ pick() {
       --border-label="$REPLY"
       --bind='alt-enter:transform:if [[ $FZF_QUERY == */* ]]; then
           printf "change-input-label:\e[33m A name cannot contain / "
+        elif [[ $FZF_QUERY =~ ^[[:space:]]*[.] ]]; then
+          printf "change-input-label:\e[33m A name cannot start with . "
         elif [[ $FZF_QUERY == *[![:space:]]* ]]; then
           echo "become:printf \"new\n%s\" \"\$FZF_QUERY\""
         fi'
