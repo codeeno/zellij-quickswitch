@@ -33,11 +33,11 @@ mode=normal
 #
 
 # Runs an action in another session, without waiting long for one that is stuck. Not
-# every system has timeout
+# every system has timeout. With =, as a name can start with -
 zj() {
   local limit=()
   if type timeout &>/dev/null; then limit=(timeout 2); fi
-  "${limit[@]}" zellij --session "$1" action "${@:2}" </dev/null 2>/dev/null
+  "${limit[@]}" zellij --session="$1" action "${@:2}" </dev/null 2>/dev/null
 }
 
 # Id, folder and title of the focused pane of each tab. A session has no active tab
@@ -381,10 +381,10 @@ remove() {
     printf 'change-input-label:\e[1;31m %s %s? Press Ctrl+X again ' "$action" "$1"
   else
     if [[ $action == Delete ]]; then
-      zellij delete-session "$1" >/dev/null 2>&1 || true
+      zellij delete-session -- "$1" >/dev/null 2>&1 || true
     elif zj "$1" save-session >/dev/null; then
       # Without a save, a new session would be gone instead of exited
-      zellij kill-session "$1" >/dev/null 2>&1 || true
+      zellij kill-session -- "$1" >/dev/null 2>&1 || true
       for _ in {1..20}; do
         load_sessions
         if has "$1" "${exited[@]}"; then break; fi
@@ -392,6 +392,35 @@ remove() {
       done
     fi
     printf 'change-input-label(%s)+reload-sync:%q _rows' "$search_label" "$0"
+  fi
+}
+
+# Asks for the new name of a session. The name is kept in a file, so that it needs no
+# quoting
+rename_start() {
+  if listed "$1" "$dir/exited"; then
+    printf 'change-input-label:\e[33m Only a running session can be renamed '
+  else
+    printf '%s\n' "$1" >"$dir/rename"
+    echo "become:echo rename"
+  fi
+}
+
+# Renames to the typed name, or tells what is wrong with it
+rename_check() {
+  local old query=${FZF_QUERY:-}
+  IFS= read -r old <"$dir/rename"
+  if [[ $query != *[![:space:]]* ]]; then
+    printf 'change-input-label:\e[33m Type the new name '
+  elif [[ $query == */* ]]; then
+    printf 'change-input-label:\e[33m A name cannot contain / '
+  elif [[ $query == "$old" ]]; then
+    echo "become:echo back"
+  elif listed "$query" "$dir/running" "$dir/exited"; then
+    printf 'change-input-label:\e[33m %s exists already ' "$query"
+  else
+    printf '%s\n' "$query" >"$dir/new-name"
+    echo "become:echo renamed"
   fi
 }
 
@@ -419,7 +448,7 @@ hints() {
 }
 
 pick() {
-  local rows=$1 start=$2 self accent options ghost
+  local rows=$1 start=$2 self accent options ghost name label
   printf -v self %q "$0"
   options=(
     --no-height --no-tmux --no-multi --no-print-query --no-expect --margin=0 --padding=0
@@ -443,7 +472,21 @@ pick() {
     --bind='focus:transform-preview-label:printf " %s " {1}'
   )
   # The boxes on the left have the color of the view
-  if [[ $view == projects ]]; then
+  if [[ $view == rename ]]; then
+    IFS= read -r name <"$dir/rename"
+    accent=$sessions_color
+    label=" Rename $name "
+    hints Enter rename Esc back
+    # Typing does not search, so that the session stays selected
+    options+=(
+      --list-label=' Sessions ' --input-label="$label" --ghost='Type the new name'
+      --border-label="$REPLY" --disabled --query="$name"
+      --bind="enter,ctrl-j,alt-enter:transform:$self _rename-check"
+      --bind="change:change-input-label:$label"
+      --bind='esc:become(echo back)'
+      --bind='tab:ignore,btab:ignore,up:ignore,down:ignore,ctrl-p:ignore'
+    )
+  elif [[ $view == projects ]]; then
     ghost="Type to search"
     if ! type zoxide &>/dev/null; then ghost="Projects need zoxide"; fi
     accent=$projects_color
@@ -456,7 +499,8 @@ pick() {
     )
   else
     accent=$sessions_color
-    hints Enter switch Alt+Enter new Ctrl+P projects Ctrl+O layout Ctrl+X kill Esc close
+    hints Enter switch Alt+Enter new Ctrl+P projects Ctrl+O layout Ctrl+R rename Ctrl+X kill \
+      Esc close
     # shellcheck disable=SC2016
     options+=(
       --list-label=' Sessions ' --input-label="$search_label"
@@ -470,6 +514,7 @@ pick() {
       # Without {1}, as fzf would skip it when nothing matches
       --bind="ctrl-o:transform:$self _next-layout ''"
       --bind="ctrl-x:transform:$self _remove {1}"
+      --bind="ctrl-r:transform:$self _rename-start {1}"
       # Moving, typing or Esc cancels
       --bind="focus:+change-input-label($search_label)"
       --bind="change:+change-input-label($search_label)"
@@ -529,8 +574,36 @@ check_commands() {
   exit 1
 }
 
+# The position of a session in the list, for the start action of fzf
+position_of() {
+  local i shown=("${running[@]}" "${exited[@]:0:max_exited}")
+  REPLY=""
+  for i in "${!shown[@]}"; do
+    if [[ ${shown[i]} == "$1" ]]; then REPLY="pos($((i + 1)))" && return; fi
+  done
+}
+
+# Keeps its place and folder in the history
+rename_session() {
+  local old=$1 new=$2 line
+  if ! zj "$old" rename-session -- "$new" >/dev/null; then return; fi
+  if [[ -f $history ]]; then
+    while IFS= read -r line; do
+      if [[ ${line%%$'\t'*} == "$old" ]]; then line=$new${line:${#old}}; fi
+      printf '%s\n' "$line"
+    done <"$history" >"$history.$$"
+    mv "$history.$$" "$history"
+  fi
+  if [[ $old == "$current" ]]; then
+    # Zellij finds the session, and marks it as the current one, by this name
+    export ZELLIJ_SESSION_NAME=$new
+    mv "$open" "$state/open-$new"
+    open=$state/open-$new
+  fi
+}
+
 pick_session() {
-  local start rows choice name status
+  local start rows choice name status selected=""
   dir=""
   trap close EXIT
   trap 'exit 0' TERM HUP
@@ -554,6 +627,11 @@ pick_session() {
       # The session used before this one, or the last running one when going backwards
       start="pos(2)"
       if [[ $1 == previous ]]; then start="pos(${#running[@]})"; fi
+      # Or the one that was just renamed
+      if [[ -n $selected ]]; then
+        position_of "$selected"
+        start=${REPLY:-$start}
+      fi
     fi
     status=0
     choice=$(pick "$rows" "$start") || status=$?
@@ -570,6 +648,22 @@ pick_session() {
         # Ctrl X may have changed them
         load_sessions
         write_names
+        ;;
+      rename)
+        IFS= read -r selected <"$dir/rename"
+        view=rename
+        ;;
+      back | renamed)
+        if [[ $choice == renamed ]]; then
+          IFS= read -r name <"$dir/new-name"
+          rename_session "$selected" "$name"
+          selected=$name
+          load_sessions
+          load_folders
+          save_history
+          write_names
+        fi
+        view=sessions
         ;;
       new$'\n'*)
         read -r name <<<"${choice#*$'\n'}"
@@ -635,6 +729,8 @@ case $command in
     IFS= read -r current <"$dir/running"
     remove "$1"
     ;;
+  _rename-start) rename_start "$1" ;;
+  _rename-check) rename_check ;;
   _rows)
     load_sessions
     load_folders

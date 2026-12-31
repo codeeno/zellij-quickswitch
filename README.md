@@ -111,6 +111,7 @@ similar. If yours cannot, bind another key such as `Alt s`.
 | `Ctrl Shift Tab`, `Shift Tab`, `Up` | Previous row | Previous row |
 | `Ctrl P` | Show the projects | Show the sessions |
 | `Ctrl O` | Next layout for the new session | Next layout for the new session |
+| `Ctrl R` | Rename a running session. `Enter` renames, `Esc` goes back | |
 | `Ctrl X` twice | Kill a running session, delete an exited one | |
 | `Esc` | Close | Close |
 
@@ -119,6 +120,8 @@ similar. If yours cannot, bind another key such as `Alt s`.
   create a session. All layouts in the `layouts` folder of zellij are offered.
 - A killed session keeps its tabs, panes and commands and can be resurrected. The
   programs running in it are ended, so save your work first.
+- A renamed session keeps its place in the list. Zellij can only rename a running
+  session, so resurrect an exited one first.
 - The five last used exited sessions are listed.
 
 ![The list of projects](docs/projects.png)

@@ -7,7 +7,7 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-groups=(switch create projects remove odd small)
+groups=(switch create projects remove rename odd small)
 
 if (($# != 1)); then
   if (($# > 1)); then groups=("$@"); fi
@@ -104,7 +104,7 @@ press() {
     sleep 0.15
   done
 }
-write() { terminal send-keys -l "$1" && sleep 0.4; }
+write() { terminal send-keys -l -- "$1" && sleep 0.4; }
 until_true() {
   local _
   for _ in {1..50}; do
@@ -250,6 +250,46 @@ test_remove() {
   check "asks before deleting" shows "Delete gamma ray? Press Ctrl+X again"
   press C-x
   check "deletes an exited session" state_is "gamma ray" ""
+}
+
+test_rename() {
+  open && write beta && press C-r
+  check "Ctrl R asks for the new name" shows "Rename beta"
+  check "starting with the old one" shows "│  beta   "
+  press Escape
+  check "Esc goes back to the sessions" shows "Search sessions"
+  check "without renaming" state_is beta running
+  close
+  open && write beta && press C-r && until_true shows "Rename beta"
+  press BSpace BSpace BSpace BSpace && write "gamma ray" && press Enter
+  check "refuses a name that exists" shows "gamma ray exists already"
+  press BSpace BSpace BSpace BSpace BSpace BSpace BSpace BSpace BSpace && write a/b && press Enter
+  check "refuses a slash" shows "A name cannot contain /"
+  press BSpace BSpace BSpace && write "-b c" && press Enter
+  check "Enter renames it" state_is "-b c" running
+  check "the old name is gone" state_is beta ""
+  check "and goes back to the sessions" shows "Search sessions"
+  check "with the renamed one selected" shows "▌ ●  -b c"
+  press Enter
+  check "which it switches to" session_is "-b c"
+  open && press C-r && until_true shows "Rename alpha" && write 2 && press Enter
+  check "renames another session than the current one" state_is alpha2 running
+  close
+  open && write "-b c" && press C-r && until_true shows "Rename -b c" && write 2 && press Enter
+  check "renames the current session" shows "Zellij (-b c2)"
+  close
+  open
+  check "which is still marked as current" shows "-b c2 (here)"
+  check "and keeps its place in the history" shows "▌ ●  alpha2"
+  close
+  open
+  check "the keybind still works afterwards" shows "Esc close"
+  press M-s
+  check "and moves the selection" shows "▌ ●  gamma ray"
+  close
+  open && write gamma && press C-x C-x && until_true state_is "gamma ray" exited && sleep 0.5
+  press C-r
+  check "refuses to rename an exited session" shows "Only a running session can be renamed"
 }
 
 test_odd() {
